@@ -42,7 +42,7 @@ const (
 func xidLine(code, sequence int64) verdict.XidEvent {
 	return verdict.XidEvent{
 		XidCode: code, Message: "NVRM: Xid (PCI:0000:1b:00): " + strconv.FormatInt(code, 10), PCIAddress: pci1,
-		Count: 1, Sequence: sequence,
+		Sequence: sequence,
 	}
 }
 
@@ -205,8 +205,10 @@ func TestXidEntitiesAndErrorCodeOfDecodedLines(t *testing.T) {
 	assert.Equal(t, []*pb.Entity{
 		{EntityType: "PCI", EntityValue: bus1},
 		{EntityType: "GPU_UUID", EntityValue: gpu1},
-	}, events[0].EntitiesImpacted, "a GPU's recovery events can clear only what they can name")
-	assert.Equal(t, map[string]string{"gpc": "0", "tpc": "1", "sm": "2"}, events[0].Metadata)
+		{EntityType: "GPC", EntityValue: "0"},
+		{EntityType: "TPC", EntityValue: "1"},
+		{EntityType: "SM", EntityValue: "2"},
+	}, events[0].EntitiesImpacted)
 	assert.Equal(t, []string{"149.NETIR"}, events[1].ErrorCode)
 }
 
@@ -323,7 +325,7 @@ func TestXidEventsArePublishedInBatches(t *testing.T) {
 // The grouped line repeats after a None line, so the fault stays.
 func TestXidGroupedLinePlacedByItsLastLine(t *testing.T) {
 	grouped := xidLine(48, 1)
-	grouped.Count, grouped.LastSequence = 2, 3
+	grouped.LastSequence = 3
 
 	h := newHarness()
 	h.pollXid(
@@ -413,7 +415,8 @@ func TestGPUResetSplitsTheWindow(t *testing.T) {
 	}, healthy.EntitiesImpacted)
 }
 
-// A failed reset reboots the node, even when the GPU is not in the metadata file.
+// A failed reset reboots the node at once, even when NVHV keeps failing or the
+// GPU is not in the metadata file.
 func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 	for name, tc := range map[string]struct {
 		gpus []gpumetadata.GPU
@@ -430,9 +433,13 @@ func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 			h.gpus = tc.gpus
 			h.resets = []resetlog.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: false}}
 
-			h.pollXid(xidPass)
+			for _, now := range []time.Duration{15 * time.Second, 30 * time.Second} {
+				h.now = start.Add(now)
+				h.failWith(errors.New("NVML is broken"))
+			}
 
-			require.Len(t, h.events(), 1)
+			require.Len(t, h.events(), 1, "sent before NVHV is called, and only once")
+			assert.Len(t, h.requests, 2, "one call per poll: a failed reset does not split the window")
 			e := h.events()[0]
 			assert.Equal(t, "GPU_RESET_FAILURE RESTART_VM", summary(e))
 			assert.True(t, e.IsFatal)
@@ -513,7 +520,6 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 
 	cfg := h.config()
 	cfg.SavedState = statefile.State{XidLastTo: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
-	cfg.BootTime = start.Add(99_000 * time.Second)
 	cfg.Save = func(s statefile.State) error { saved = s; return nil }
 
 	h.failing = true
@@ -535,20 +541,7 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 	assert.Equal(t, "boot-1", saved.BootID)
 
 	from, _ := h.lastWindow(t)
-	assert.Equal(t, start.Add(99_000*time.Second), from, "the new boot is read from its start")
-}
-
-func TestRebootLooksBackAtMostTwoHours(t *testing.T) {
-	h := newHarness()
-	h.now = start.Add(100_000 * time.Second)
-
-	cfg := h.config()
-	cfg.SavedState = statefile.State{XidLastTo: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
-	h.m = New(cfg) // booted at 0: long ago
-	h.poll(xidPass)
-
-	from, _ := h.lastWindow(t)
-	assert.Equal(t, h.now.Add(-2*time.Hour), from)
+	assert.Equal(t, h.now.Add(-2*time.Hour), from, "the new boot is read from 2 hours back")
 }
 
 func TestStateWithoutABootIsThisBoot(t *testing.T) {

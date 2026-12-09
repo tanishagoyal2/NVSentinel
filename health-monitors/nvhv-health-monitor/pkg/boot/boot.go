@@ -12,24 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package boot reads the host's boot ID and boot time from the kernel.
+// Package boot reads the host's boot ID from the kernel.
 package boot
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
-	"time"
 )
 
-// Default paths of the kernel files.
-const (
-	DefaultIDPath   = "/proc/sys/kernel/random/boot_id"
-	DefaultStatPath = "/proc/stat"
-)
+// DefaultIDPath is the kernel file that holds the boot ID.
+const DefaultIDPath = "/proc/sys/kernel/random/boot_id"
 
 // ID returns the boot ID in the file at path.
 func ID(path string) (string, error) {
@@ -44,29 +37,4 @@ func ID(path string) (string, error) {
 	}
 
 	return id, nil
-}
-
-// Time returns when the node booted: btime in the /proc/stat file at path.
-func Time(path string) (time.Time, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("failed to read the boot time from %s: %w", path, err)
-	}
-
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for sc.Scan() {
-		value, ok := strings.CutPrefix(sc.Text(), "btime ")
-		if !ok {
-			continue
-		}
-
-		sec, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("failed to parse btime %q in %s: %w", value, path, err)
-		}
-
-		return time.Unix(sec, 0), nil
-	}
-
-	return time.Time{}, fmt.Errorf("no btime line in %s", path)
 }

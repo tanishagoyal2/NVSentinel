@@ -97,19 +97,16 @@ type Config struct {
 	// when unset.
 	ProcessingStrategy pb.ProcessingStrategy
 	Xid                XidConfig
-	// BootID and BootTime are the current boot. A saved state of another boot
-	// means the node rebooted while the monitor was down.
-	BootID   string
-	BootTime time.Time
+	// BootID is the current boot. A saved state of another boot means the node
+	// rebooted while the monitor was down.
+	BootID string
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
-	// Alive, if set, is called after each NVHV call, so a long poll is not
-	// taken for a hung one.
-	Alive func()
 }
 
-// rebootLookback caps how far back the first window after a reboot starts,
-// so Xids logged before the monitor started are not missed.
+// rebootLookback is how far back the first window after a reboot starts, so
+// Xids logged before the monitor started are not missed. NVHV and the GPU reset
+// reader read only the current boot, so the window can start before it.
 const rebootLookback = 2 * time.Hour
 
 // maxXidWindow caps one poll's window, so a backlog after a long outage is
@@ -141,6 +138,10 @@ type Monitor struct {
 	// resetsFailingSince is when reading GPU reset lines started failing; zero
 	// while it works.
 	resetsFailingSince time.Time
+
+	// failedResetSent is the time of the last failed GPU reset whose event was
+	// delivered, so a window read again does not send it twice.
+	failedResetSent time.Time
 
 	// bootID stays the old boot until the reboot's HEALTHY event is delivered,
 	// so a restart before then sends it again.
@@ -182,8 +183,8 @@ func New(cfg Config) *Monitor {
 	return m
 }
 
-// segment is one Evaluate call: the Xid window (from, to] and the GPU resets
-// logged at to, published after the window's Xids.
+// segment is one Evaluate call: the Xid window (from, to] and the successful
+// GPU resets logged at to, published after the window's Xids.
 type segment struct {
 	from, to time.Time
 	resets   []resetlog.Reset
@@ -192,42 +193,61 @@ type segment struct {
 	stale bool
 }
 
-// Poll evaluates the Xid window up to now, split at each GPU reset, and
-// publishes what changed. A failed segment stops the poll; the next poll
+// Poll evaluates the Xid window up to now, split at each successful GPU reset,
+// and publishes what changed. A failed segment stops the poll; the next poll
 // resumes after the last delivered segment.
 func (m *Monitor) Poll(ctx context.Context) {
 	if !m.handleReboot(ctx) {
 		return
 	}
 
-	for _, seg := range m.segments(ctx) {
-		ok := m.evaluate(ctx, seg)
+	segments, failed := m.segments(ctx)
+	if !m.publishFailedResets(ctx, failed) {
+		return
+	}
 
-		if m.cfg.Alive != nil {
-			m.cfg.Alive()
-		}
-
-		if !ok {
+	for _, seg := range segments {
+		if !m.evaluate(ctx, seg) {
 			return
 		}
 	}
 }
 
-// segments splits (lastTo, now] at each GPU reset, capped at maxXidWindow.
-func (m *Monitor) segments(ctx context.Context) []segment {
+// publishFailedResets sends the event of each failed GPU reset before any NVHV
+// call: a failed reset can break NVML, and NVHV calls with it. The event only
+// adds a fault, so it needs no place among the Xids. It reports whether the poll
+// may go on.
+func (m *Monitor) publishFailedResets(ctx context.Context, failed []resetlog.Reset) bool {
+	failed = slices.DeleteFunc(failed, func(r resetlog.Reset) bool { return !r.Time.After(m.failedResetSent) })
+	if len(failed) == 0 {
+		return true
+	}
+
+	if !m.publishXid(ctx, m.resetEvents(failed)) {
+		return false
+	}
+
+	m.failedResetSent = failed[len(failed)-1].Time
+
+	return true
+}
+
+// segments splits (lastTo, now] at each successful GPU reset, capped at
+// maxXidWindow, and returns the failed resets apart.
+func (m *Monitor) segments(ctx context.Context) (out []segment, failed []resetlog.Reset) {
 	now := m.cfg.Now()
 
-	// Same-microsecond restart or clock stepped back: never mark time read
-	// before it is over.
+	// Clock stepped back: never mark time read before it is over.
 	if !now.After(m.lastTo) {
-		slog.Warn("The clock is not past the end of the last Xid window; Xid events wait until it is",
+		slog.Warn("The clock is behind the end of the last Xid window; Xid reading resumes when it passes it, "+
+			"and Xid lines logged before that end are skipped",
 			"windowEnd", m.lastTo, "now", now)
 
-		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}
+		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}, nil
 	}
 
 	if !m.cfg.Xid.Enabled {
-		return []segment{{from: m.lastTo, to: now}}
+		return []segment{{from: m.lastTo, to: now}}, nil
 	}
 
 	if limit := m.lastTo.Add(maxXidWindow); now.After(limit) {
@@ -236,16 +256,20 @@ func (m *Monitor) segments(ctx context.Context) []segment {
 
 	resets, err := m.cfg.Xid.Resets.Resets(ctx, m.lastTo, now)
 	if err != nil {
-		return []segment{m.unreadableResets(now, err)}
+		return []segment{m.unreadableResets(now, err)}, nil
 	}
 
 	m.resetsFailingSince = time.Time{}
 
-	var out []segment
-
 	from := m.lastTo
 
 	for _, r := range resets {
+		if !r.Success {
+			failed = append(failed, r)
+
+			continue
+		}
+
 		if n := len(out); n > 0 && out[n-1].to.Equal(r.Time) {
 			out[n-1].resets = append(out[n-1].resets, r)
 
@@ -260,7 +284,7 @@ func (m *Monitor) segments(ctx context.Context) []segment {
 		out = append(out, segment{from: from, to: now})
 	}
 
-	return out
+	return out, failed
 }
 
 // unreadableResets holds the window for up to CollectionFailureAfter so its
@@ -336,7 +360,10 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	}
 
 	if m.cfg.Xid.Enabled {
-		if !xidCollected(v.Results) {
+		if check := xidUnread(v.Results); check != "" {
+			slog.Warn("NVHV did not read the Xid window; it is read again next poll",
+				"check", check, "windowStart", seg.from)
+
 			return false
 		}
 
@@ -554,8 +581,8 @@ func (m *Monitor) applySavedState(s statefile.State) {
 	}
 }
 
-// handleReboot clears the previous boot's Xid faults, then reads from boot
-// start, at most rebootLookback back. Until that HEALTHY event is delivered,
+// handleReboot clears the previous boot's Xid faults, then reads from
+// rebootLookback back. Until that HEALTHY event is delivered,
 // polls stop and the old boot stays saved. It reports whether the poll may go on.
 func (m *Monitor) handleReboot(ctx context.Context) bool {
 	if !m.rebootPending {
@@ -573,9 +600,6 @@ func (m *Monitor) handleReboot(ctx context.Context) bool {
 	m.bootID = m.cfg.BootID
 
 	m.lastTo = m.cfg.Now().Add(-rebootLookback)
-	if m.cfg.BootTime.After(m.lastTo) {
-		m.lastTo = m.cfg.BootTime
-	}
 
 	m.saveState()
 
@@ -591,7 +615,7 @@ func (m *Monitor) saveState() {
 	s := statefile.State{
 		UnreachableRaised: m.unreachableSent,
 		CollectionRaised:  []string{},
-		XidLastTo:         unixMicro(m.lastTo),
+		XidLastTo:         m.lastTo.UnixMicro(),
 		BootID:            m.bootID,
 	}
 
@@ -608,16 +632,7 @@ func (m *Monitor) saveState() {
 	}
 }
 
-// unixMicro is t in Unix microseconds, or zero for a zero t.
-func unixMicro(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-
-	return t.UnixMicro()
-}
-
-// fromUnixMicro is the inverse of unixMicro: zero gives a zero time.
+// fromUnixMicro is the time of Unix microseconds us; zero gives a zero time.
 func fromUnixMicro(us int64) time.Time {
 	if us <= 0 {
 		return time.Time{}
@@ -636,20 +651,21 @@ func failureCode(err error) string {
 	return status.Code(err).String()
 }
 
-// xidCollected reports whether NVHV read the Xid window: it was not busy, and
-// no Xid result is UNKNOWN or a collection failure. No Xid result counts as
-// read: no Xid check applies, so there was nothing to find.
-func xidCollected(results []verdict.Result) bool {
+// xidUnread returns the check that kept NVHV from reading the Xid window, or ""
+// if it was read: NVHV was busy, or an Xid result is UNKNOWN or a collection
+// failure. No Xid result counts as read: no Xid check applies, so there was
+// nothing to find.
+func xidUnread(results []verdict.Result) string {
 	for _, r := range results {
 		if r.CheckID == collectionSourceBusy {
-			return false
+			return r.CheckID
 		}
 
 		if r.Category == verdict.CategoryXid && !r.Skipped &&
 			(r.Severity == verdict.Unknown || isCollectionFailure(r)) {
-			return false
+			return r.CheckID
 		}
 	}
 
-	return true
+	return ""
 }

@@ -17,6 +17,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -92,7 +93,10 @@ func main() {
 }
 
 func run() error {
-	featureflags.NewRegistry(defaultAgentName).SetStoreOnlyMode(*processingStrategy)
+	flags := featureflags.NewRegistry(defaultAgentName)
+	flags.SetStoreOnlyMode(*processingStrategy)
+	// NVHVXIDError events have their own strategy, or the monitor's when unset.
+	flags.Set("xid_store_only_mode", cmp.Or(*xidProcessingStrategy, *processingStrategy) == "STORE_ONLY")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

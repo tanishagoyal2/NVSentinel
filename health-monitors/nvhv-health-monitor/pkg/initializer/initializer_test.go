@@ -62,24 +62,19 @@ func TestValidate(t *testing.T) {
 	assert.ErrorContains(t, err, "unexpected processingStrategy value")
 }
 
-func TestReadBootNeedsTheBootIDOnlyForXid(t *testing.T) {
+func TestReadBootID(t *testing.T) {
 	dir := t.TempDir()
-	idPath, statPath := filepath.Join(dir, "boot_id"), filepath.Join(dir, "stat")
-	require.NoError(t, os.WriteFile(statPath, []byte("cpu  1 2 3\nbtime 1700000000\n"), 0o600))
+	idPath := filepath.Join(dir, "boot_id")
 
-	_, _, err := readBoot(idPath, statPath, true)
-	require.ErrorContains(t, err, "boot ID, which Xid detection needs")
-
-	_, started, err := readBoot(idPath, statPath, false)
-	require.NoError(t, err, "without Xid detection the boot ID is optional")
-	assert.Equal(t, time.Unix(1_700_000_000, 0), started)
+	_, err := readBootID(idPath)
+	require.ErrorContains(t, err, "failed to read the boot ID")
 
 	require.NoError(t, os.WriteFile(idPath, []byte("\n"), 0o600))
-	_, _, err = readBoot(idPath, statPath, true)
+	_, err = readBootID(idPath)
 	require.ErrorContains(t, err, "empty", "an empty boot ID cannot tell a reboot from a restart")
 
 	require.NoError(t, os.WriteFile(idPath, []byte("b1\n"), 0o600))
-	id, _, err := readBoot(idPath, statPath, true)
+	id, err := readBootID(idPath)
 	require.NoError(t, err)
 	assert.Equal(t, "b1", id)
 }

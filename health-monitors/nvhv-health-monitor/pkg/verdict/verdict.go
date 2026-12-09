@@ -79,7 +79,7 @@ type Result struct {
 	XidEventsErr error
 }
 
-// XidEvent is one entry of an Xid result's "events"; identical lines share one, with Count.
+// XidEvent is one entry of an Xid result's "events"; identical lines share one.
 type XidEvent struct {
 	NVLink5        *NVLink5Detail  `json:"nvlink5,omitempty"`
 	RecoveryAction *RecoveryAction `json:"recovery_action,omitempty"`
@@ -89,7 +89,6 @@ type XidEvent struct {
 	PCIAddress     string          `json:"pci_address"`
 	Message        string          `json:"message"`
 	XidCode        int64           `json:"xid_code"`
-	Count          int64           `json:"count,omitempty"`
 	// Sequence is the 1-based position of the first line in NVHV's journal
 	// scan, comparable across one call's results; zero if unknown.
 	Sequence int64 `json:"sequence,omitempty"`

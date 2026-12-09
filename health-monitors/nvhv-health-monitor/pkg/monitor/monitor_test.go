@@ -72,9 +72,8 @@ func (h *harness) config() Config {
 
 			return nil
 		},
-		Xid:      XidConfig{Enabled: true, Metadata: h, Resets: h},
-		BootID:   "boot-1",
-		BootTime: time.Unix(0, 0),
+		Xid:    XidConfig{Enabled: true, Metadata: h, Resets: h},
+		BootID: "boot-1",
 	}
 }
 
@@ -652,8 +651,7 @@ func (h *harness) lastWindow(t *testing.T) (from, to time.Time) {
 	return *r.XidFrom, *r.XidTo
 }
 
-// start is a recent date: a window end saved in microseconds before 1970-01-12
-// reads as Unix seconds.
+// start is a recent date.
 var start = time.Unix(1_700_000_000, 0)
 
 func TestWindowAdvancesAfterADeliveredPoll(t *testing.T) {
@@ -819,30 +817,23 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 	assert.Equal(t, h.now, to)
 }
 
-func TestWindowDoesNotAdvancePastTheReadTime(t *testing.T) {
-	for name, back := range map[string]time.Duration{
-		"restart in the same microsecond": 0,
-		"clock stepped back":              5 * time.Second,
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness()
-			h.m = h.restarted(&statefile.State{XidLastTo: start.UnixMicro(), BootID: "boot-1"})
+func TestWindowDoesNotAdvanceWhenTheClockStepsBack(t *testing.T) {
+	h := newHarness()
+	h.m = h.restarted(&statefile.State{XidLastTo: start.UnixMicro(), BootID: "boot-1"})
 
-			h.now = start.Add(-back)
-			h.poll(xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1)), xidPass)
+	h.now = start.Add(-5 * time.Second)
+	h.poll(xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1)), xidPass)
 
-			from, to := h.lastWindow(t)
-			assert.Equal(t, start, from)
-			assert.Equal(t, start.Add(time.Microsecond), to, "the request still ends after its start")
-			assert.Empty(t, h.batches, "the Xids of a window that does not advance are read again later")
+	from, to := h.lastWindow(t)
+	assert.Equal(t, start, from)
+	assert.Equal(t, start.Add(time.Microsecond), to, "the request still ends after its start")
+	assert.Empty(t, h.batches, "the Xids of a window that does not advance are read again later")
 
-			h.now = start.Add(15 * time.Second)
-			h.poll(xidPass)
+	h.now = start.Add(15 * time.Second)
+	h.poll(xidPass)
 
-			from, _ = h.lastWindow(t)
-			assert.Equal(t, start, from, "nothing was marked read early")
-		})
-	}
+	from, _ = h.lastWindow(t)
+	assert.Equal(t, start, from, "nothing was marked read early")
 }
 
 func TestPascalCase(t *testing.T) {
@@ -856,18 +847,4 @@ func TestPascalCase(t *testing.T) {
 	} {
 		assert.Equal(t, want, pascalCase(id), id)
 	}
-}
-
-// The reset splits the poll into two calls.
-func TestAliveAfterEachCall(t *testing.T) {
-	h := newHarness()
-	alive := 0
-	h.m.cfg.Alive = func() { alive++ }
-	h.resets = []resetlog.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: true}}
-
-	h.now = start.Add(15 * time.Second)
-	h.poll(xidPass)
-
-	assert.Len(t, h.requests, 2)
-	assert.Equal(t, 2, alive)
 }

@@ -89,7 +89,7 @@ func InitializeAll(params Params) (*Components, error) {
 	slog.Info("Event handling strategy configured", "processingStrategy", params.ProcessingStrategy,
 		"xidEnabled", params.XidEnabled, "xidProcessingStrategy", params.XidProcessingStrategy)
 
-	bootID, bootTime, err := readBoot(boot.DefaultIDPath, boot.DefaultStatPath, params.XidEnabled)
+	bootID, err := readBootID(boot.DefaultIDPath)
 	if err != nil {
 		return nil, err
 	}
@@ -124,8 +124,7 @@ func InitializeAll(params Params) (*Components, error) {
 	}
 
 	// Healthy while polls complete, even failed NVHV calls: a restart would not
-	// fix NVHV. Waiting on the platform connector is not hung. A poll split at
-	// GPU resets marks itself alive per call.
+	// fix NVHV. Waiting on the platform connector is not hung.
 	healthChecker := server.NewPollingHealthChecker(3*params.PollInterval + params.RequestTimeout)
 	healthChecker.AllowWaitingOn(pub.WaitingOnServer)
 
@@ -146,9 +145,7 @@ func InitializeAll(params Params) (*Components, error) {
 			Metadata:           gpumetadata.NewReader(params.MetadataPath),
 			Resets:             &resetlog.Reader{BootID: bootID},
 		},
-		BootID:   bootID,
-		BootTime: bootTime,
-		Alive:    healthChecker.MarkAlive,
+		BootID: bootID,
 	})
 
 	return &Components{
@@ -208,22 +205,12 @@ func parseStrategy(name, value string) (pb.ProcessingStrategy, error) {
 
 const maxNVHVReply = 64 << 20
 
-// readBoot reads the boot ID and time. Xid detection needs the boot ID, or a
-// reboot would leave the earlier boot's Xid faults raised.
-func readBoot(idPath, statPath string, xidEnabled bool) (string, time.Time, error) {
-	id, err := boot.ID(idPath)
+// readBootID reads the boot ID, which tells a reboot from a restart.
+func readBootID(path string) (string, error) {
+	id, err := boot.ID(path)
 	if err != nil {
-		if xidEnabled {
-			return "", time.Time{}, fmt.Errorf("failed to read the boot ID, which Xid detection needs: %w", err)
-		}
-
-		slog.Warn("Read boot ID", "error", err)
+		return "", fmt.Errorf("failed to read the boot ID: %w", err)
 	}
 
-	started, err := boot.Time(statPath)
-	if err != nil {
-		slog.Warn("Read boot time; after a reboot the first window looks back the full lookback", "error", err)
-	}
-
-	return id, started, nil
+	return id, nil
 }

@@ -35,8 +35,8 @@ type State struct {
 	// such as "xid") with a raised NVHV<kind>CollectionFailure event.
 	CollectionRaised []string `json:"collectionRaised"`
 	// XidLastTo is where the next Xid window starts, in Unix microseconds;
-	// zero means none yet. v1.35.0 saved seconds under the same key, so its
-	// state file is removed on upgrade.
+	// zero means none yet. v1.35.0 saved Unix seconds under the same key, so
+	// remove this key, not the whole file, before upgrading from it.
 	XidLastTo int64 `json:"xidLastTo,omitempty"`
 	// BootID is the boot the state was saved in, to tell a reboot from a
 	// restart. Empty means unknown.
