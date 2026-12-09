@@ -121,7 +121,6 @@ updates:
       - "/demos/local-custom-remediation-demo/memory-reclaim-controller"
       - "/gpu-reset"
       - "/health-monitors/gpu-health-monitor"
-      - "/health-monitors/nvhv-health-monitor"
       - "/health-monitors/syslog-health-monitor"
       - "/log-collector"
       - "/metadata-collector"
