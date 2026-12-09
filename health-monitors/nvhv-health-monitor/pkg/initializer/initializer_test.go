@@ -15,6 +15,8 @@
 package initializer
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -27,22 +29,53 @@ import (
 func TestValidate(t *testing.T) {
 	ok := Params{NodeName: "n", PollInterval: 15 * time.Second, RequestTimeout: 90 * time.Second, ProcessingStrategy: "STORE_ONLY"}
 
-	strategy, err := validate(ok)
+	strategy, xidStrategy, err := validate(ok)
 	require.NoError(t, err, "the timeout may exceed the poll interval")
 	assert.Equal(t, pb.ProcessingStrategy_STORE_ONLY, strategy)
+	assert.Equal(t, pb.ProcessingStrategy_UNSPECIFIED, xidStrategy, "unset: the monitor uses processingStrategy")
 
-	_, err = validate(Params{PollInterval: time.Second})
+	ok.XidProcessingStrategy = "EXECUTE_REMEDIATION"
+	strategy, xidStrategy, err = validate(ok)
+	require.NoError(t, err)
+	assert.Equal(t, pb.ProcessingStrategy_STORE_ONLY, strategy, "only Xid events remediate")
+	assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, xidStrategy)
+
+	ok.XidProcessingStrategy = "UNSPECIFIED"
+	_, _, err = validate(ok)
+	assert.ErrorContains(t, err, "unexpected xidProcessingStrategy value")
+
+	ok.XidProcessingStrategy = ""
+
+	_, _, err = validate(Params{PollInterval: time.Second})
 	assert.ErrorContains(t, err, "node name is required")
 
-	_, err = validate(Params{NodeName: "n"})
+	_, _, err = validate(Params{NodeName: "n"})
 	assert.ErrorContains(t, err, "poll-interval must be positive")
 
 	ok.RequestTimeout = 0
-	_, err = validate(ok)
+	_, _, err = validate(ok)
 	assert.ErrorContains(t, err, "request-timeout must be positive")
 
 	ok.RequestTimeout = time.Minute
 	ok.ProcessingStrategy = "NOT_A_STRATEGY"
-	_, err = validate(ok)
+	_, _, err = validate(ok)
 	assert.ErrorContains(t, err, "unexpected processingStrategy value")
+}
+
+func TestReadBootNeedsTheBootIDOnlyForXid(t *testing.T) {
+	dir := t.TempDir()
+	idPath, statPath := filepath.Join(dir, "boot_id"), filepath.Join(dir, "stat")
+	require.NoError(t, os.WriteFile(statPath, []byte("cpu  1 2 3\nbtime 1700000000\n"), 0o600))
+
+	_, _, err := readBoot(idPath, statPath, true)
+	require.ErrorContains(t, err, "boot ID, which Xid detection needs")
+
+	_, started, err := readBoot(idPath, statPath, false)
+	require.NoError(t, err, "without Xid detection the boot ID is optional")
+	assert.Equal(t, time.Unix(1_700_000_000, 0), started)
+
+	require.NoError(t, os.WriteFile(idPath, []byte("b1\n"), 0o600))
+	id, _, err := readBoot(idPath, statPath, true)
+	require.NoError(t, err)
+	assert.Equal(t, "b1", id)
 }
