@@ -74,6 +74,10 @@ func TestReadBootNeedsTheBootIDOnlyForXid(t *testing.T) {
 	require.NoError(t, err, "without Xid detection the boot ID is optional")
 	assert.Equal(t, time.Unix(1_700_000_000, 0), started)
 
+	require.NoError(t, os.WriteFile(idPath, []byte("\n"), 0o600))
+	_, _, err = readBoot(idPath, statPath, true)
+	require.ErrorContains(t, err, "empty", "an empty boot ID cannot tell a reboot from a restart")
+
 	require.NoError(t, os.WriteFile(idPath, []byte("b1\n"), 0o600))
 	id, _, err := readBoot(idPath, statPath, true)
 	require.NoError(t, err)
