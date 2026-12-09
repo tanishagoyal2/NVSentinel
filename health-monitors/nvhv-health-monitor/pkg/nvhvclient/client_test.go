@@ -75,10 +75,10 @@ func sampleVerdict() *verdict.Verdict {
 			ObservedStrings: map[string]string{"gpu_id": "GPU-1", "pci_address": "0000:1b:00.0"},
 			XidEvents: []verdict.XidEvent{{
 				XidCode: 154, Message: "NVRM: Xid (PCI:0000:1b:00): 154, ...", PCIAddress: "0000:1b:00.0",
-				Count: 2, Sequence: 3, LastSequence: 7,
+				Sequence: 3, LastSequence: 7,
 				RecoveryAction: &verdict.RecoveryAction{ToCode: "0x4"},
 			}, {
-				XidCode: 149, Message: "NVRM: Xid (PCI:0000:1b:00): 149, ...", Count: 1, Sequence: 5,
+				XidCode: 149, Message: "NVRM: Xid (PCI:0000:1b:00): 149, ...", Sequence: 5,
 				NVLink5: &verdict.NVLink5Detail{SubComponent: "NETIR"}, GPC: ptr(int64(0)), SM: ptr(int64(2)),
 			}},
 		}},

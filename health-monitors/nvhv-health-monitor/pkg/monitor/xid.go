@@ -89,8 +89,8 @@ func (m *Monitor) xidFaultEvent(r verdict.Result, e verdict.XidEvent) *pb.Health
 		action = xidAction(r.RemediationActions, gpu.resettable)
 	}
 
-	return withUnits(m.xidEvent(gpuEntities(gpu.pci, gpu.uuid), e.Message, xidErrorCode(e),
-		r.Severity == verdict.Critical, action), e)
+	return m.xidEvent(append(gpuEntities(gpu.pci, gpu.uuid), unitEntities(e)...), e.Message, xidErrorCode(e),
+		r.Severity == verdict.Critical, action)
 }
 
 // xidAction maps the first remediation step. A GPU reset is asked for only
@@ -269,22 +269,22 @@ func (m *Monitor) xidGPU(r verdict.Result, e verdict.XidEvent) gpuIdentity {
 	return g
 }
 
-// withUnits puts GPC, TPC and SM in metadata, not entities: recovery events
-// cannot name them, so the fault would never clear.
-func withUnits(ev *pb.HealthEvent, e verdict.XidEvent) *pb.HealthEvent {
-	for key, value := range map[string]*int64{"gpc": e.GPC, "tpc": e.TPC, "sm": e.SM} {
-		if value == nil {
-			continue
-		}
+// unitEntities names the GPC, TPC and SM of an Xid 13 line. A recovery event
+// that names only the GPU still clears the fault: it clears every fault that
+// has all of its entities.
+func unitEntities(e verdict.XidEvent) []*pb.Entity {
+	var out []*pb.Entity
 
-		if ev.Metadata == nil {
-			ev.Metadata = map[string]string{}
+	for _, u := range []struct {
+		kind  string
+		value *int64
+	}{{"GPC", e.GPC}, {"TPC", e.TPC}, {"SM", e.SM}} {
+		if u.value != nil {
+			out = append(out, &pb.Entity{EntityType: u.kind, EntityValue: strconv.FormatInt(*u.value, 10)})
 		}
-
-		ev.Metadata[key] = strconv.FormatInt(*value, 10)
 	}
 
-	return ev
+	return out
 }
 
 func gpuEntities(pci, uuid string) []*pb.Entity {
