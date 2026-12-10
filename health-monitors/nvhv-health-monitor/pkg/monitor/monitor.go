@@ -315,11 +315,9 @@ func (m *Monitor) unreadableResets(to time.Time, err error) segment {
 func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	callCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
 
-	// No window when Xid is off, so an NVHV without window fields still works.
-	req := verdict.Request{}
-	if m.cfg.Xid.Enabled {
-		req = verdict.Request{XidFrom: &seg.from, XidTo: &seg.to}
-	}
+	// The window is sent when Xid is off too, so NVHV reads only the new
+	// journal lines, not the whole boot.
+	req := verdict.Request{XidFrom: &seg.from, XidTo: &seg.to}
 
 	v, err := m.cfg.Evaluate(callCtx, req)
 

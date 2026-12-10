@@ -59,12 +59,6 @@ func (c *Client) Evaluate(ctx context.Context, r verdict.Request) (*verdict.Verd
 
 	req, resp := dynamicpb.NewMessage(s.request), dynamicpb.NewMessage(s.response)
 
-	if (r.XidFrom != nil || r.XidTo != nil) && s.windowErr != nil {
-		c.forgetSchema()
-
-		return nil, fmt.Errorf("failed to send the Xid window to NVHV: %w", s.windowErr)
-	}
-
 	if r.XidFrom != nil {
 		req.Set(s.xidFrom, s.timestamp(s.xidFrom, *r.XidFrom))
 	}

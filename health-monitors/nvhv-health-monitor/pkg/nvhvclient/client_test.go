@@ -320,8 +320,9 @@ func TestEvaluateSendsTheXidWindow(t *testing.T) {
 	assert.Nil(t, got.XidTo)
 }
 
-// A window NVHV cannot take fails only requests that send one.
-func TestNewSchemaKeepsWhyTheWindowCannotBeSent(t *testing.T) {
+// Every request sends the Xid window, so an NVHV that can't take it is
+// incompatible.
+func TestNewSchemaRejectsAWindowNVHVCannotTake(t *testing.T) {
 	for name, tc := range map[string]struct {
 		edit func(*descriptorpb.FileDescriptorProto)
 		want string
@@ -359,10 +360,9 @@ func TestNewSchemaKeepsWhyTheWindowCannotBeSent(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s, err := newSchema(filesWith(t, tc.edit))
-			require.NoError(t, err)
-			require.ErrorIs(t, s.windowErr, ErrIncompatibleSchema)
-			assert.ErrorContains(t, s.windowErr, tc.want)
+			_, err := newSchema(filesWith(t, tc.edit))
+			require.ErrorIs(t, err, ErrIncompatibleSchema)
+			assert.ErrorContains(t, err, tc.want)
 		})
 	}
 }

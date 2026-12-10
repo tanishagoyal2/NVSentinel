@@ -372,7 +372,13 @@ func TestXidDisabled(t *testing.T) {
 
 	assert.Empty(t, h.batches, "no Xid event, no reset event and no NVHVXIDCollectionFailure")
 	assert.Len(t, h.requests, 2, "one call per poll: the GPU reset lines are not read, so they split no window")
-	assert.Nil(t, h.requests[0].XidFrom, "no window is sent, so an NVHV without one still answers")
+	for i, from := range []time.Time{start, start.Add(15 * time.Second)} {
+		req := h.requests[i]
+		require.NotNil(t, req.XidFrom, "the window is sent, so NVHV reads only the new journal lines")
+		assert.Equal(t, from, *req.XidFrom)
+	}
+
+	assert.Equal(t, h.now, *h.requests[1].XidTo)
 	assert.Equal(t, h.now, h.m.lastTo, "the window still moves, so turning Xid on later sends nothing older")
 }
 

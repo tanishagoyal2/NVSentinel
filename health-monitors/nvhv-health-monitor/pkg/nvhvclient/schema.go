@@ -43,11 +43,8 @@ type schema struct {
 	method            string
 	request, response protoreflect.MessageDescriptor
 
-	xidFrom, xidTo protoreflect.FieldDescriptor // the request's Xid window
-	seconds, nanos protoreflect.FieldDescriptor // of google.protobuf.Timestamp
-	// windowErr fails only requests with a window, so an older NVHV still
-	// answers the other checks.
-	windowErr        error
+	xidFrom, xidTo   protoreflect.FieldDescriptor // the request's Xid window
+	seconds, nanos   protoreflect.FieldDescriptor // of google.protobuf.Timestamp
 	version, results protoreflect.FieldDescriptor
 	check            checkFields
 	action           actionFields
@@ -142,9 +139,7 @@ func (s *schema) bindVerdict() error {
 		return f.err
 	}
 
-	s.windowErr = s.bindWindow()
-
-	return nil
+	return s.bindWindow()
 }
 
 func (s *schema) bindWindow() error {
@@ -164,7 +159,7 @@ func (s *schema) bindWindow() error {
 			return fmt.Errorf("%w: %s must not be in a oneof", ErrIncompatibleSchema, fd.FullName())
 		}
 
-		// An NVHV that takes Unix seconds gets no window rather than one it misreads.
+		// An NVHV that takes Unix seconds would misread the window.
 		if fd.Message().FullName() != timestampName {
 			return fmt.Errorf("%w: %s must be a %s", ErrIncompatibleSchema, fd.FullName(), timestampName)
 		}
