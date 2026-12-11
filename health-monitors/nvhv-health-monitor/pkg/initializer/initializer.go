@@ -94,6 +94,16 @@ func InitializeAll(params Params) (*Components, error) {
 		return nil, err
 	}
 
+	resets := &resetlog.Reader{BootID: bootID}
+
+	// Fail at once on a build or mount that cannot read the host journal.
+	if params.XidEnabled {
+		now := time.Now()
+		if _, err := resets.Resets(context.Background(), now, now); err != nil {
+			return nil, fmt.Errorf("failed to read the GPU reset lines that Xid detection needs: %w", err)
+		}
+	}
+
 	// A long Xid window can exceed gRPC's default 4 MiB reply.
 	nvhvConn, err := grpc.NewClient(params.NVHVAddress, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxNVHVReply)))
@@ -143,7 +153,7 @@ func InitializeAll(params Params) (*Components, error) {
 			Enabled:            params.XidEnabled,
 			ProcessingStrategy: xidStrategy,
 			Metadata:           gpumetadata.NewReader(params.MetadataPath),
-			Resets:             &resetlog.Reader{BootID: bootID},
+			Resets:             resets,
 		},
 		BootID: bootID,
 	})

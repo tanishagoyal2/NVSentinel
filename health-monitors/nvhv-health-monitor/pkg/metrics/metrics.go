@@ -33,8 +33,9 @@ const (
 const (
 	// ReasonEventsUnreadable: a result's observed events could not be read.
 	ReasonEventsUnreadable = "events_unreadable"
-	// ReasonNoEvents: a CRITICAL or WARNING Xid result listed no events.
-	ReasonNoEvents = "no_events"
+	// ReasonInsufficientData: a CRITICAL or WARNING Xid result has no Xid lines to
+	// build its events from, so its fault is not sent.
+	ReasonInsufficientData = "insufficient_data"
 	// ReasonResetLinesUnreadable: the GPU reset lines could not be read.
 	ReasonResetLinesUnreadable = "reset_lines_unreadable"
 	// ReasonResetGPUUnknown: a reset GPU is not in the metadata file; no event sent.

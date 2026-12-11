@@ -34,7 +34,7 @@ import (
 
 const (
 	gpu1 = "GPU-1"
-	pci1 = "0000:1b:00.0" // as NVHV writes it
+	pci1 = "0000:1b:00.0" // NVHV writes 0000:1b:00; the .0 tests normalization
 	bus1 = "0000:1b:00"   // as events name it
 )
 
@@ -232,7 +232,7 @@ func TestXid154EachLineByWhereItGoes(t *testing.T) {
 		"0x2": "154 RESTART_VM",
 		"0x3": "154 CONTACT_SUPPORT",
 		"0x4": "154 COMPONENT_RESET",
-		"0x5": "154 NONE", // Recover IMEX Domain: no action known
+		"0x5": "154 NONE", // Recover IMEX Domain: unknown, and the result is INFO
 		"0x6": "154 RESTART_VM",
 		"0x7": "154 RESTART_VM",
 		"bad": "154 NONE",
@@ -241,7 +241,7 @@ func TestXid154EachLineByWhereItGoes(t *testing.T) {
 	} {
 		t.Run(to, func(t *testing.T) {
 			h := newHarness()
-			// The result's severity is ignored; each line maps by its own action.
+			// Each line maps by its own action, not by the INFO severity.
 			line := recoveryLine(to, 1)
 			if to == "no action" {
 				line.RecoveryAction = nil
@@ -253,6 +253,22 @@ func TestXid154EachLineByWhereItGoes(t *testing.T) {
 			e := h.events()[0]
 			assert.Equal(t, want, summary(e))
 			assert.Equal(t, want != "HEALTHY" && want != "154 NONE", e.IsFatal)
+		})
+	}
+}
+
+func TestXid154UnknownCodeBySeverity(t *testing.T) {
+	for sev, want := range map[verdict.Severity]string{
+		verdict.Critical: "154 CONTACT_SUPPORT",
+		verdict.Warning:  "154 NONE",
+	} {
+		t.Run(string(sev), func(t *testing.T) {
+			h := newHarness()
+			h.pollXid(xidResult("gpu_xid_154", sev, recoveryLine("0x5", 1)))
+
+			require.Len(t, h.events(), 1)
+			assert.Equal(t, want, summary(h.events()[0]))
+			assert.Equal(t, sev == verdict.Critical, h.events()[0].IsFatal)
 		})
 	}
 }
@@ -338,7 +354,7 @@ func TestXidGroupedLinePlacedByItsLastLine(t *testing.T) {
 
 func TestXidResultsTheMonitorCannotRead(t *testing.T) {
 	unreadable := metrics.XidProcessingErrors.WithLabelValues("node-1", metrics.ReasonEventsUnreadable)
-	noEvents := metrics.XidProcessingErrors.WithLabelValues("node-1", metrics.ReasonNoEvents)
+	noEvents := metrics.XidProcessingErrors.WithLabelValues("node-1", metrics.ReasonInsufficientData)
 	beforeUnreadable, beforeNoEvents := testutil.ToFloat64(unreadable), testutil.ToFloat64(noEvents)
 
 	bad := xidResult("gpu_xid_48", verdict.Critical)
@@ -421,8 +437,8 @@ func TestGPUResetSplitsTheWindow(t *testing.T) {
 	}, healthy.EntitiesImpacted)
 }
 
-// A failed reset reboots the node at once, even when NVHV keeps failing or the
-// GPU is not in the metadata file.
+// A failed reset reboots the node, also when the GPU is not in the metadata
+// file. Like a successful one, it goes out once NVHV has read the window up to it.
 func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 	for name, tc := range map[string]struct {
 		gpus []gpumetadata.GPU
@@ -437,21 +453,43 @@ func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness()
 			h.gpus = tc.gpus
-			h.resets = []resetlog.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: false}}
+			reset := start.Add(5 * time.Second)
+			h.resets = []resetlog.Reset{{Time: reset, UUID: gpu1, Success: false}}
 
-			for _, now := range []time.Duration{15 * time.Second, 30 * time.Second} {
-				h.now = start.Add(now)
-				h.failWith(errors.New("NVML is broken"))
-			}
+			h.now = start.Add(15 * time.Second)
+			h.failWith(errors.New("unavailable"))
+			assert.Empty(t, h.events(), "nothing is sent while NVHV fails")
 
-			require.Len(t, h.events(), 1, "sent before NVHV is called, and only once")
-			assert.Len(t, h.requests, 2, "one call per poll: a failed reset does not split the window")
+			h.now = start.Add(30 * time.Second)
+			h.poll(xidPass)
+
+			require.Len(t, h.events(), 1)
+			assert.Equal(t, reset, *h.requests[1].XidTo, "a failed reset splits the window")
 			e := h.events()[0]
 			assert.Equal(t, "GPU_RESET_FAILURE RESTART_VM", summary(e))
 			assert.True(t, e.IsFatal)
 			assert.Equal(t, tc.want, e.EntitiesImpacted)
 		})
 	}
+}
+
+// An older successful reset in the same window does not clear a newer failed one.
+func TestGPUResetsInJournalOrder(t *testing.T) {
+	h := newHarness()
+	h.resets = []resetlog.Reset{
+		{Time: start.Add(5 * time.Second), UUID: gpu1, Success: true},
+		{Time: start.Add(10 * time.Second), UUID: gpu1, Success: false},
+	}
+
+	h.now = start.Add(15 * time.Second)
+	h.pollVerdicts(
+		&verdict.Verdict{Results: []verdict.Result{xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1))}},
+		&verdict.Verdict{Results: []verdict.Result{xidPass}},
+		&verdict.Verdict{Results: []verdict.Result{xidPass}},
+	)
+
+	assert.Len(t, h.requests, 3)
+	assert.Equal(t, []string{"48 COMPONENT_RESET", "HEALTHY", "GPU_RESET_FAILURE RESTART_VM"}, summaries(h.events()))
 }
 
 func TestGPUResetOfAGPUNotInTheMetadataFileSendsNothing(t *testing.T) {
@@ -510,12 +548,53 @@ func TestUnreadableResetLinesHoldTheWindowForAWhile(t *testing.T) {
 	h.now = h.now.Add(5 * time.Minute)
 	h.poll(fault)
 
-	assert.Len(t, h.events(), 1, "published without its resets")
-	assert.Equal(t, h.now, h.m.lastTo)
+	assert.Equal(t, h.now, h.m.lastTo, "published without its resets")
+	assert.Equal(t, []string{GPUResetUnreadableCheckName, XidCheckName}, checkNames(h.events()))
+	raised := h.events()[0]
+	assert.True(t, raised.IsFatal)
+	assert.Contains(t, raised.Message, "no journal files were found")
 
 	h.resetsErr = nil
 	h.pollXid(xidPass)
 	assert.True(t, h.m.resetsFailingSince.IsZero(), "a read that works ends the failure")
+	cleared := h.events()[2]
+	assert.Equal(t, GPUResetUnreadableCheckName, cleared.CheckName)
+	assert.True(t, cleared.IsHealthy)
+}
+
+// A restarted monitor clears a raised NVHVGPUResetUnreadable once the reset
+// lines are read, and does not raise it again while they are not.
+func TestGPUResetUnreadableSurvivesARestart(t *testing.T) {
+	var saved statefile.State
+
+	h := newHarness()
+	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
+	h.resetsErr = errors.New("unreadable")
+
+	h.pollXid(xidPass)
+	h.now = h.now.Add(5 * time.Minute)
+	h.poll(xidPass)
+	require.True(t, saved.GPUResetUnreadableRaised)
+
+	h.m = h.restarted(&saved)
+	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
+	h.resetsErr = nil
+	before := len(h.events())
+	h.pollXid(xidPass)
+
+	require.Len(t, h.events(), before+1)
+	assert.Equal(t, GPUResetUnreadableCheckName, h.events()[before].CheckName)
+	assert.True(t, h.events()[before].IsHealthy)
+	assert.False(t, saved.GPUResetUnreadableRaised)
+}
+
+func checkNames(events []*pb.HealthEvent) []string {
+	out := make([]string, 0, len(events))
+	for _, e := range events {
+		out = append(out, e.CheckName)
+	}
+
+	return out
 }
 
 func TestRebootClearsEveryXidFault(t *testing.T) {

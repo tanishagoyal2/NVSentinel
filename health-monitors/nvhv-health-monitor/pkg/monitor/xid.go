@@ -162,7 +162,7 @@ func (m *Monitor) placedEvents(r verdict.Result) []placedEvent {
 	}
 
 	if len(r.XidEvents) == 0 {
-		metrics.XidProcessingErrors.WithLabelValues(m.cfg.NodeName, metrics.ReasonNoEvents).Inc()
+		metrics.XidProcessingErrors.WithLabelValues(m.cfg.NodeName, metrics.ReasonInsufficientData).Inc()
 		slog.Error("Xid result lists no events; it sends no event", "check", r.CheckID, "severity", r.Severity)
 
 		return nil
@@ -181,15 +181,16 @@ func (m *Monitor) placedEvents(r verdict.Result) []placedEvent {
 func (m *Monitor) recoveryPlacedEvents(r verdict.Result) []placedEvent {
 	placed := make([]placedEvent, 0, len(r.XidEvents))
 	for _, e := range r.XidEvents {
-		placed = append(placed, placedEvent{e.Position(), m.recoveryActionEvent(m.xidGPU(r, e), e)})
+		placed = append(placed, placedEvent{e.Position(), m.recoveryActionEvent(r, m.xidGPU(r, e), e)})
 	}
 
 	return placed
 }
 
 // recoveryActionEvent is the fault of an Xid 154 line, or a HEALTHY event for
-// the GPU when the line goes back to None.
-func (m *Monitor) recoveryActionEvent(gpu gpuIdentity, e verdict.XidEvent) *pb.HealthEvent {
+// the GPU when the line goes back to None. A code the monitor doesn't know asks
+// for support when the result is CRITICAL.
+func (m *Monitor) recoveryActionEvent(r verdict.Result, gpu gpuIdentity, e verdict.XidEvent) *pb.HealthEvent {
 	entities := gpuEntities(gpu.pci, gpu.uuid)
 
 	code, ok := uint64(0), false
@@ -215,6 +216,10 @@ func (m *Monitor) recoveryActionEvent(gpu gpuIdentity, e verdict.XidEvent) *pb.H
 		// NVSentinel cannot stop P2P traffic.
 		return m.xidEvent(entities, e.Message, xidErrorCode(e), true, pb.RecommendedAction_CONTACT_SUPPORT)
 	default:
+		if r.Severity == verdict.Critical {
+			return m.xidEvent(entities, e.Message, xidErrorCode(e), true, pb.RecommendedAction_CONTACT_SUPPORT)
+		}
+
 		return m.xidEvent(entities, e.Message, xidErrorCode(e), false, pb.RecommendedAction_NONE)
 	}
 }

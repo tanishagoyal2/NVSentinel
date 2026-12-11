@@ -31,12 +31,13 @@ import (
 type State struct {
 	// UnreachableRaised is true while an NVHVUnreachable event is raised.
 	UnreachableRaised bool `json:"unreachableRaised"`
+	// GPUResetUnreadableRaised is true while an NVHVGPUResetUnreadable event is raised.
+	GPUResetUnreadableRaised bool `json:"gpuResetUnreadableRaised,omitempty"`
 	// CollectionRaised lists the categories (the verdict's own category names,
 	// such as "xid") with a raised NVHV<kind>CollectionFailure event.
 	CollectionRaised []string `json:"collectionRaised"`
 	// XidLastTo is where the next Xid window starts, in Unix microseconds;
-	// zero means none yet. v1.35.0 saved Unix seconds under the same key, so
-	// remove this key, not the whole file, before upgrading from it.
+	// zero means none yet.
 	XidLastTo int64 `json:"xidLastTo,omitempty"`
 	// BootID is the boot the state was saved in, to tell a reboot from a
 	// restart. Empty means unknown.

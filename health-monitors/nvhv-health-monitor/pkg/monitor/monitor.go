@@ -38,6 +38,10 @@ import (
 // unreachable.
 const UnreachableCheckName = "NVHVUnreachable"
 
+// GPUResetUnreadableCheckName is the check name of the event sent when the GPU reset
+// lines stay unreadable for longer than CollectionFailureAfter.
+const GPUResetUnreadableCheckName = "NVHVGPUResetUnreadable"
+
 // PublishFunc delivers one batch of events. It returns nil once the batch was
 // delivered or was refused for good (sending it again would get the same
 // answer); an error means it is offered again on the next poll.
@@ -109,8 +113,10 @@ type Config struct {
 // reader read only the current boot, so the window can start before it.
 const rebootLookback = 2 * time.Hour
 
-// maxXidWindow caps one poll's window, so a backlog after a long outage is
-// read in bounded steps.
+// maxXidWindow caps one poll's window. One NVHV call returns every Xid of its
+// window, so a backlog after a long outage could outlast the request timeout or
+// the reply limit; the call would then fail on every poll and the window would
+// never move. The backlog is read oldest first, one step per poll.
 const maxXidWindow = 30 * time.Minute
 
 // xidBatchSize is the most Xid events published in one batch.
@@ -136,12 +142,10 @@ type Monitor struct {
 	lastTo time.Time
 
 	// resetsFailingSince is when reading GPU reset lines started failing; zero
-	// while it works.
+	// while it works. resetsErr is the last failure.
 	resetsFailingSince time.Time
-
-	// failedResetSent is the time of the last failed GPU reset whose event was
-	// delivered, so a window read again does not send it twice.
-	failedResetSent time.Time
+	resetsErr          error
+	resetsRaised       bool
 
 	// bootID stays the old boot until the reboot's HEALTHY event is delivered,
 	// so a restart before then sends it again.
@@ -183,8 +187,8 @@ func New(cfg Config) *Monitor {
 	return m
 }
 
-// segment is one Evaluate call: the Xid window (from, to] and the successful
-// GPU resets logged at to, published after the window's Xids.
+// segment is one Evaluate call: the Xid window (from, to] and the GPU resets
+// logged at to, published after the window's Xids.
 type segment struct {
 	from, to time.Time
 	resets   []resetlog.Reset
@@ -193,7 +197,7 @@ type segment struct {
 	stale bool
 }
 
-// Poll evaluates the Xid window up to now, split at each successful GPU reset,
+// Poll evaluates the Xid window up to now, split at each GPU reset,
 // and publishes what changed. A failed segment stops the poll; the next poll
 // resumes after the last delivered segment.
 func (m *Monitor) Poll(ctx context.Context) {
@@ -201,10 +205,8 @@ func (m *Monitor) Poll(ctx context.Context) {
 		return
 	}
 
-	segments, failed := m.segments(ctx)
-	if !m.publishFailedResets(ctx, failed) {
-		return
-	}
+	segments := m.segments(ctx)
+	m.handleResetLines(ctx)
 
 	for _, seg := range segments {
 		if !m.evaluate(ctx, seg) {
@@ -213,28 +215,31 @@ func (m *Monitor) Poll(ctx context.Context) {
 	}
 }
 
-// publishFailedResets sends the event of each failed GPU reset before any NVHV
-// call: a failed reset can break NVML, and NVHV calls with it. The event only
-// adds a fault, so it needs no place among the Xids. It reports whether the poll
-// may go on.
-func (m *Monitor) publishFailedResets(ctx context.Context, failed []resetlog.Reset) bool {
-	failed = slices.DeleteFunc(failed, func(r resetlog.Reset) bool { return !r.Time.After(m.failedResetSent) })
-	if len(failed) == 0 {
-		return true
+// handleResetLines raises NVHVGPUResetUnreadable once the GPU reset lines
+// have been unreadable for CollectionFailureAfter, and clears it after they are
+// read again. Without them, resets neither clear Xid faults nor reboot the node.
+func (m *Monitor) handleResetLines(ctx context.Context) {
+	failing := !m.resetsFailingSince.IsZero() &&
+		m.cfg.Now().Sub(m.resetsFailingSince) >= m.cfg.CollectionFailureAfter
+	if failing == m.resetsRaised {
+		return
 	}
 
-	if !m.publishXid(ctx, m.resetEvents(failed)) {
-		return false
+	msg := "GPU reset lines are read again"
+	if failing {
+		msg = "Cannot read the GPU reset lines in the host journal, so GPU resets do not clear Xid faults " +
+			"and failed resets do not reboot the node: " + m.resetsErr.Error()
 	}
 
-	m.failedResetSent = failed[len(failed)-1].Time
-
-	return true
+	if m.publishOne(ctx, m.outageEvent(GPUResetUnreadableCheckName, msg, !failing)) {
+		m.resetsRaised = failing
+		m.saveState()
+	}
 }
 
-// segments splits (lastTo, now] at each successful GPU reset, capped at
-// maxXidWindow, and returns the failed resets apart.
-func (m *Monitor) segments(ctx context.Context) (out []segment, failed []resetlog.Reset) {
+// segments splits (lastTo, now] at each GPU reset, capped at maxXidWindow, so
+// each reset event goes out in journal order among the Xids.
+func (m *Monitor) segments(ctx context.Context) (out []segment) {
 	now := m.cfg.Now()
 
 	// Clock stepped back: never mark time read before it is over.
@@ -243,11 +248,11 @@ func (m *Monitor) segments(ctx context.Context) (out []segment, failed []resetlo
 			"and Xid lines logged before that end are skipped",
 			"windowEnd", m.lastTo, "now", now)
 
-		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}, nil
+		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}
 	}
 
 	if !m.cfg.Xid.Enabled {
-		return []segment{{from: m.lastTo, to: now}}, nil
+		return []segment{{from: m.lastTo, to: now}}
 	}
 
 	if limit := m.lastTo.Add(maxXidWindow); now.After(limit) {
@@ -256,7 +261,7 @@ func (m *Monitor) segments(ctx context.Context) (out []segment, failed []resetlo
 
 	resets, err := m.cfg.Xid.Resets.Resets(ctx, m.lastTo, now)
 	if err != nil {
-		return []segment{m.unreadableResets(now, err)}, nil
+		return []segment{m.unreadableResets(now, err)}
 	}
 
 	m.resetsFailingSince = time.Time{}
@@ -264,12 +269,6 @@ func (m *Monitor) segments(ctx context.Context) (out []segment, failed []resetlo
 	from := m.lastTo
 
 	for _, r := range resets {
-		if !r.Success {
-			failed = append(failed, r)
-
-			continue
-		}
-
 		if n := len(out); n > 0 && out[n-1].to.Equal(r.Time) {
 			out[n-1].resets = append(out[n-1].resets, r)
 
@@ -284,7 +283,7 @@ func (m *Monitor) segments(ctx context.Context) (out []segment, failed []resetlo
 		out = append(out, segment{from: from, to: now})
 	}
 
-	return out, failed
+	return out
 }
 
 // unreadableResets holds the window for up to CollectionFailureAfter so its
@@ -297,6 +296,8 @@ func (m *Monitor) unreadableResets(to time.Time, err error) segment {
 	if m.resetsFailingSince.IsZero() {
 		m.resetsFailingSince = now
 	}
+
+	m.resetsErr = err
 
 	if now.Sub(m.resetsFailingSince) < m.cfg.CollectionFailureAfter {
 		slog.Error("Read GPU reset lines; the Xid window is read again next poll", "error", err)
@@ -560,6 +561,7 @@ func forget(reported map[string]fault, r verdict.Result) {
 // reading starts now, so older Xids are not published again.
 func (m *Monitor) applySavedState(s statefile.State) {
 	m.unreachableSent = s.UnreachableRaised
+	m.resetsRaised = s.GPUResetUnreadableRaised
 	m.lastTo = fromUnixMicro(s.XidLastTo)
 	m.bootID = s.BootID
 
@@ -611,10 +613,11 @@ func (m *Monitor) saveState() {
 	}
 
 	s := statefile.State{
-		UnreachableRaised: m.unreachableSent,
-		CollectionRaised:  []string{},
-		XidLastTo:         m.lastTo.UnixMicro(),
-		BootID:            m.bootID,
+		UnreachableRaised:        m.unreachableSent,
+		GPUResetUnreadableRaised: m.resetsRaised,
+		CollectionRaised:         []string{},
+		XidLastTo:                m.lastTo.UnixMicro(),
+		BootID:                   m.bootID,
 	}
 
 	for category, ep := range m.collection {
